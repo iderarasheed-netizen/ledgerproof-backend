@@ -1,0 +1,247 @@
+import io
+import math
+import re
+from datetime import datetime
+import numpy as np
+import pdfplumber
+from pypdf import PdfReader
+
+SUSPICIOUS_PRODUCERS = (
+    "ilovepdf",
+    "sejda",
+    "smallpdf",
+    "pdfescape",
+    "foxit phantom",
+    "adobe acrobat",
+    "canva",
+    "photoshop",
+    "libreoffice",
+    "microsoft word",
+    "wps",
+)
+
+BENFORD_EXPECTED = np.array([math.log10(1.0 + 1.0 / d) for d in range(1, 10)], dtype=np.float64)
+
+def inspect_pdf_metadata(file_bytes: bytes) -> dict:
+    """Inspects internal PDF trailer metadata for post-issuance editing tools and timestamp drift."""
+    reader = PdfReader(io.BytesIO(file_bytes))
+    meta = reader.metadata or {}
+
+    creator = str(meta.get("/Creator", "")).strip()
+    producer = str(meta.get("/Producer", "")).strip()
+    creation_date = str(meta.get("/CreationDate", "")).strip()
+    mod_date = str(meta.get("/ModDate", "")).strip()
+
+    flags = []
+    combined_software = f"{creator} {producer}".lower()
+    for tool in SUSPICIOUS_PRODUCERS:
+        if tool in combined_software:
+            flags.append(f"PDF modified or re-exported using third-party editor ({tool})")
+
+    if creation_date and mod_date and creation_date != mod_date:
+        flags.append("Modification timestamp differs from original CreationDate")
+
+    return {
+        "page_count": len(reader.pages),
+        "creator": creator or "Unknown",
+        "producer": producer or "Unknown",
+        "creation_date": creation_date or "N/A",
+        "mod_date": mod_date or "N/A",
+        "metadata_tamper_flags": flags,
+    }
+
+def _parse_money(val: str | None) -> float:
+    if not val:
+        return 0.0
+    cleaned = re.sub(r"[^\d.\-]", "", str(val).replace(",", ""))
+    if cleaned in ("", "-", ".", "-."):
+        return 0.0
+    try:
+        return round(float(cleaned), 2)
+    except ValueError:
+        return 0.0
+
+def extract_transactions_from_pdf(file_bytes: bytes) -> list[dict]:
+    """Extracts structured transaction rows (Date, Narration, Debit, Credit, Balance) via pdfplumber."""
+    rows_out: list[dict] = []
+    date_pattern = re.compile(r"^\d{2}[-/]\w{2,3}[-/]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4}")
+
+    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+        for page_num, page in enumerate(pdf.pages, start=1):
+            tables = page.extract_tables() or []
+            for table in tables:
+                for raw_row in table:
+                    cells = [c.strip().replace("\n", " ") if c else "" for c in raw_row]
+                    if len(cells) < 5:
+                        continue
+                    if not date_pattern.match(cells[0]):
+                        continue
+                    debit = _parse_money(cells[-3])
+                    credit = _parse_money(cells[-2])
+                    balance = _parse_money(cells[-1])
+                    narration = " ".join(cells[1:-3]).strip() or "Bank Entry"
+                    rows_out.append({
+                        "page": page_num,
+                        "date": cells[0],
+                        "narration": narration,
+                        "debit": debit,
+                        "credit": credit,
+                        "reported_balance": balance,
+                    })
+
+            # Fallback line-based parser if bank statement uses borderless text columns
+            if not rows_out:
+                text = page.extract_text() or ""
+                for line in text.splitlines():
+                    parts = line.strip().split()
+                    if len(parts) >= 5 and date_pattern.match(parts[0]):
+                        try:
+                            bal = _parse_money(parts[-1])
+                            cred = _parse_money(parts[-2])
+                            deb = _parse_money(parts[-3])
+                            narr = " ".join(parts[1:-3])
+                            rows_out.append({
+                                "page": page_num,
+                                "date": parts[0],
+                                "narration": narr,
+                                "debit": deb,
+                                "credit": cred,
+                                "reported_balance": bal,
+                            })
+                        except Exception:
+                            continue
+
+    return rows_out
+def run_deterministic_audit(file_bytes: bytes) -> dict:
+    """Runs deterministic kobo-level ledger reconciliation, metadata check, and cash-flow underwriting."""
+    metadata_report = inspect_pdf_metadata(file_bytes)
+    txs = extract_transactions_from_pdf(file_bytes)
+
+    if len(txs) < 2:
+        raise ValueError(
+            "Could not extract at least 2 structured transaction rows. Ensure the PDF contains selectable text/tables (not a scanned camera photo)."
+        )
+
+    reconciliation_breaks = []
+    audited_rows = []
+    total_credit = 0.0
+    total_debit = 0.0
+    round_credit_count = 0
+    credit_amounts = []
+
+    # First row establishes opening running balance anchor
+    prev_balance = txs[0]["reported_balance"]
+    total_credit += txs[0]["credit"]
+    total_debit += txs[0]["debit"]
+    if txs[0]["credit"] > 0:
+        credit_amounts.append(txs[0]["credit"])
+
+    audited_rows.append({
+        **txs[0],
+        "expected_balance": prev_balance,
+        "discrepancy": 0.0,
+        "tampered": False,
+    })
+
+    for idx in range(1, len(txs)):
+        row = txs[idx]
+        expected_bal = round(prev_balance + row["credit"] - row["debit"], 2)
+        diff = round(row["reported_balance"] - expected_bal, 2)
+        is_tampered = abs(diff) > 0.01  # Tolerance of 1 kobo / cent
+
+        if is_tampered:
+            reconciliation_breaks.append({
+                "row_index": idx + 1,
+                "page": row["page"],
+                "date": row["date"],
+                "narration": row["narration"],
+                "expected_balance": expected_bal,
+                "reported_balance": row["reported_balance"],
+                "discrepancy": diff,
+            })
+
+        total_credit += row["credit"]
+        total_debit += row["debit"]
+        if row["credit"] > 0:
+            credit_amounts.append(row["credit"])
+            if row["credit"] >= 10000 and row["credit"] % 5000 == 0:
+                round_credit_count += 1
+
+        audited_rows.append({
+            **row,
+            "expected_balance": expected_bal,
+            "discrepancy": diff,
+            "tampered": is_tampered,
+        })
+        prev_balance = row["reported_balance"]
+
+    # Benford's Law Chi-Square test on inflows & outflows
+    nonzero_amts = [t["credit"] for t in txs if t["credit"] > 0] + [t["debit"] for t in txs if t["debit"] > 0]
+    digits = []
+    for a in nonzero_amts:
+        s = f"{abs(a):.4f}".lstrip("0").lstrip(".")
+        if s and s[0].isdigit() and s[0] != "0":
+            digits.append(int(s[0]))
+
+    total_d = max(len(digits), 1)
+    obs_counts = np.array([digits.count(d) for d in range(1, 10)], dtype=np.float64)
+    exp_counts = BENFORD_EXPECTED * total_d
+    chi_sq = float(np.sum(((obs_counts - exp_counts) ** 2) / np.maximum(exp_counts, 1e-6)))
+
+    # Circular / Wash Transfer Detection (same exact amount credited and debited within 2 rows)
+    wash_pairs = 0
+    for i in range(len(txs) - 1):
+        for j in range(i + 1, min(i + 4, len(txs))):
+            if txs[i]["credit"] > 5000 and abs(txs[i]["credit"] - txs[j]["debit"]) < 0.01:
+                wash_pairs += 1
+            elif txs[i]["debit"] > 5000 and abs(txs[i]["debit"] - txs[j]["credit"]) < 0.01:
+                wash_pairs += 1
+
+    # Composite Integrity Score (100 = 100% mathematically authentic, 0 = heavily altered)
+    integrity_score = 100
+    integrity_score -= len(reconciliation_breaks) * 35
+    integrity_score -= len(metadata_report["metadata_tamper_flags"]) * 15
+    if wash_pairs >= 2:
+        integrity_score -= min(20, wash_pairs * 5)
+    if chi_sq > 18.0 and len(nonzero_amts) >= 25:
+        integrity_score -= 10
+    integrity_score = max(0, min(100, integrity_score))
+
+    verdict = (
+        "TAMPERED / REJECT"
+        if len(reconciliation_breaks) > 0 or integrity_score < 60
+        else "REVIEW REQUIRED"
+        if integrity_score < 85
+        else "VERIFIED AUTHENTIC"
+    )
+
+    net_cashflow = round(total_credit - total_debit, 2)
+    avg_balance = round(float(np.mean([r["reported_balance"] for r in txs])), 2)
+    # Conservative 30% net inflow debt-service capacity
+    safe_monthly_repayment = round(max(0.0, (total_credit * 0.25) if net_cashflow > 0 else (total_credit * 0.10)), 2)
+
+    return {
+        "verdict": verdict,
+        "integrity_score": integrity_score,
+        "metadata": metadata_report,
+        "reconciliation": {
+            "total_rows_audited": len(txs),
+            "breaks_detected": len(reconciliation_breaks),
+            "breaks": reconciliation_breaks,
+        },
+        "underwriting": {
+            "opening_balance": txs[0]["reported_balance"],
+            "closing_balance": txs[-1]["reported_balance"],
+            "total_inflows": round(total_credit, 2),
+            "total_outflows": round(total_debit, 2),
+            "net_cashflow": net_cashflow,
+            "average_balance": avg_balance,
+            "safe_repayment_capacity": safe_monthly_repayment,
+        },
+        "forensics": {
+            "benford_chi_square": round(chi_sq, 2),
+            "wash_transfer_pairs": wash_pairs,
+            "round_credit_ratio_pct": round((round_credit_count / max(len(credit_amounts), 1)) * 100.0, 1),
+        },
+        "transactions": audited_rows,
+    }
