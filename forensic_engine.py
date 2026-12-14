@@ -22,9 +22,16 @@ SUSPICIOUS_PRODUCERS = (
 
 BENFORD_EXPECTED = np.array([math.log10(1.0 + 1.0 / d) for d in range(1, 10)], dtype=np.float64)
 
-def inspect_pdf_metadata(file_bytes: bytes) -> dict:
+def inspect_pdf_metadata(file_bytes: bytes, password: str | None = None) -> dict:
     """Inspects internal PDF trailer metadata for post-issuance editing tools and timestamp drift."""
     reader = PdfReader(io.BytesIO(file_bytes))
+    if reader.is_encrypted:
+        if not password:
+            raise PermissionError("PDF_PASSWORD_REQUIRED")
+        decrypt_status = reader.decrypt(password)
+        if decrypt_status == 0:
+            raise PermissionError("PDF_INVALID_PASSWORD")
+
     meta = reader.metadata or {}
 
     creator = str(meta.get("/Creator", "")).strip()
@@ -103,11 +110,11 @@ def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: l
         "reported_balance": round(balance, 2),
     }
 
-def extract_transactions_from_pdf(file_bytes: bytes) -> list[dict]:
+def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None) -> list[dict]:
     """Extracts structured transaction rows across bordered tables and borderless Nigerian bank PDFs."""
     rows_out: list[dict] = []
 
-    with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
+    with pdfplumber.open(io.BytesIO(file_bytes), password=password or "") as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
             page_rows: list[dict] = []
 
@@ -167,10 +174,10 @@ def extract_transactions_from_pdf(file_bytes: bytes) -> list[dict]:
 
     return rows_out
 
-def run_deterministic_audit(file_bytes: bytes) -> dict:
+def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> dict:
     """Runs deterministic kobo-level ledger reconciliation, metadata check, and cash-flow underwriting."""
-    metadata_report = inspect_pdf_metadata(file_bytes)
-    txs = extract_transactions_from_pdf(file_bytes)
+    metadata_report = inspect_pdf_metadata(file_bytes, password=password)
+    txs = extract_transactions_from_pdf(file_bytes, password=password)
 
     if len(txs) < 2:
         raise ValueError(
@@ -190,6 +197,8 @@ def run_deterministic_audit(file_bytes: bytes) -> dict:
     total_debit += txs[0]["debit"]
     if txs[0]["credit"] > 0:
         credit_amounts.append(txs[0]["credit"])
+        if txs[0]["credit"] >= 10000 and txs[0]["credit"] % 5000 == 0:
+            round_credit_count += 1
 
     audited_rows.append({
         **txs[0],

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from forensic_engine import run_deterministic_audit
@@ -35,7 +35,10 @@ def audit_built_in_sample(tampered: bool = False):
     return run_deterministic_audit(pdf_bytes)
 
 @app.post("/audit-pdf")
-async def audit_uploaded_pdf(file: UploadFile = File(...)):
+async def audit_uploaded_pdf(
+    file: UploadFile = File(...),
+    password: str | None = Form(default=None),
+):
     if not file.filename or not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Please upload a valid .pdf bank statement.")
 
@@ -44,7 +47,12 @@ async def audit_uploaded_pdf(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Uploaded PDF file is empty.")
 
     try:
-        return run_deterministic_audit(file_bytes)
+        return run_deterministic_audit(file_bytes, password=password)
+    except PermissionError as pe:
+        code = str(pe)
+        if code == "PDF_INVALID_PASSWORD":
+            raise HTTPException(status_code=401, detail="Incorrect PDF password. Try your account number or BVN.")
+        raise HTTPException(status_code=401, detail="This bank statement is password-protected. Enter the PDF password below.")
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
