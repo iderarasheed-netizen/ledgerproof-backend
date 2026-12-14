@@ -79,23 +79,18 @@ def _is_empty_amount_cell(cell: str) -> bool:
     return cell.strip() in ("-", "--", "---", "—", "–", "nil", "n/a", "N/A")
 
 def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: list[str], page_num: int) -> dict | None:
-    """Interprets numeric columns whether the bank uses (Debit, Credit, Balance) or (Signed Amount, Balance)."""
+    """Interprets numeric columns whether the bank uses (Debit, Credit, Balance) or (Credit, Debit, Balance)."""
     if len(numeric_tokens) < 2:
         return None
 
-    narration = " ".join(t for t in middle_tokens if t and t != "-").strip() or "Bank Transaction"
+    narration = " ".join(t for t in middle_tokens if t and not _is_empty_amount_cell(t)).strip() or "Bank Transaction"
     balance = _parse_money(numeric_tokens[-1])
 
     if len(numeric_tokens) >= 3:
-        raw_debit = numeric_tokens[-3]
-        raw_credit = numeric_tokens[-2]
-        debit = abs(_parse_money(raw_debit))
-        credit = abs(_parse_money(raw_credit))
-        # Handle banks that put CR/DR on the second-to-last column even when 3 numbers exist
-        if raw_credit.strip().upper().endswith("DR") and debit == 0:
-            debit, credit = credit, 0.0
+        col_a = abs(_parse_money(numeric_tokens[-3]))
+        col_b = abs(_parse_money(numeric_tokens[-2]))
+        debit, credit = col_a, col_b
     else:
-        # 2 numeric columns: [Amount (with +/- or CR/DR), Running Balance]
         raw_amt = numeric_tokens[-2].strip().upper()
         signed_amt = _parse_money(raw_amt)
         if signed_amt < 0 or raw_amt.endswith("DR"):
@@ -192,6 +187,28 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
         if fwd > 0.01 and rev <= 0.01:
             txs = rev_txs
 
+        # Auto-detect (Credit, Debit, Balance) vs (Debit, Credit, Balance) and Ascending vs Descending order
+    def _count_matches(rows: list[dict], swap_dc: bool) -> int:
+        matches = 0
+        for i in range(1, min(len(rows), 25)):
+            prev_b = rows[i - 1]["reported_balance"]
+            deb = rows[i]["credit"] if swap_dc else rows[i]["debit"]
+            cred = rows[i]["debit"] if swap_dc else rows[i]["credit"]
+            if abs(round(prev_b + cred - deb, 2) - rows[i]["reported_balance"]) <= 0.01:
+                matches += 1
+        return matches
+
+    candidates = [
+        (txs, False),
+        (txs, True),
+        (list(reversed(txs)), False),
+        (list(reversed(txs)), True),
+    ]
+    best_txs, should_swap = max(candidates, key=lambda item: _count_matches(item[0], item[1]))
+    txs = best_txs
+    if should_swap:
+        for r in txs:
+            r["debit"], r["credit"] = r["credit"], r["debit"]
 
     reconciliation_breaks = []
     audited_rows = []
