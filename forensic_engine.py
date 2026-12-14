@@ -50,68 +50,123 @@ def inspect_pdf_metadata(file_bytes: bytes) -> dict:
         "metadata_tamper_flags": flags,
     }
 
+MONEY_TOKEN_RE = re.compile(r"^[+-]?(?:₦|NGN)?\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?(?:\s*(?:CR|DR))?$", re.IGNORECASE)
+DATE_START_RE = re.compile(
+    r"^(?:\d{1,2}[-/\s](?:[A-Za-z]{3}|\d{1,2})[-/\s]\d{2,4}|\d{4}-\d{2}-\d{2})"
+)
+
 def _parse_money(val: str | None) -> float:
     if not val:
         return 0.0
-    cleaned = re.sub(r"[^\d.\-]", "", str(val).replace(",", ""))
-    if cleaned in ("", "-", ".", "-."):
+    s = str(val).strip().upper()
+    is_neg = s.startswith("-") or s.endswith("DR")
+    cleaned = re.sub(r"[^\d.]", "", s)
+    if not cleaned or cleaned == ".":
         return 0.0
     try:
-        return round(float(cleaned), 2)
+        num = round(float(cleaned), 2)
+        return -num if is_neg else num
     except ValueError:
         return 0.0
 
+def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: list[str], page_num: int) -> dict | None:
+    """Interprets numeric columns whether the bank uses (Debit, Credit, Balance) or (Signed Amount, Balance)."""
+    if len(numeric_tokens) < 2:
+        return None
+
+    narration = " ".join(t for t in middle_tokens if t and t != "-").strip() or "Bank Transaction"
+    balance = _parse_money(numeric_tokens[-1])
+
+    if len(numeric_tokens) >= 3:
+        raw_debit = numeric_tokens[-3]
+        raw_credit = numeric_tokens[-2]
+        debit = abs(_parse_money(raw_debit))
+        credit = abs(_parse_money(raw_credit))
+        # Handle banks that put CR/DR on the second-to-last column even when 3 numbers exist
+        if raw_credit.strip().upper().endswith("DR") and debit == 0:
+            debit, credit = credit, 0.0
+    else:
+        # 2 numeric columns: [Amount (with +/- or CR/DR), Running Balance]
+        raw_amt = numeric_tokens[-2].strip().upper()
+        signed_amt = _parse_money(raw_amt)
+        if signed_amt < 0 or raw_amt.endswith("DR"):
+            debit, credit = abs(signed_amt), 0.0
+        else:
+            debit, credit = 0.0, abs(signed_amt)
+
+    return {
+        "page": page_num,
+        "date": date_str,
+        "narration": narration[:120],
+        "debit": round(debit, 2),
+        "credit": round(credit, 2),
+        "reported_balance": round(balance, 2),
+    }
+
 def extract_transactions_from_pdf(file_bytes: bytes) -> list[dict]:
-    """Extracts structured transaction rows (Date, Narration, Debit, Credit, Balance) via pdfplumber."""
+    """Extracts structured transaction rows across bordered tables and borderless Nigerian bank PDFs."""
     rows_out: list[dict] = []
-    date_pattern = re.compile(r"^\d{2}[-/]\w{2,3}[-/]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4}")
 
     with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
+            page_rows: list[dict] = []
+
+            # Pass 1: Structured table extraction (works for GTBank, Zenith, Access, UBA, Sample PDFs)
             tables = page.extract_tables() or []
             for table in tables:
                 for raw_row in table:
                     cells = [c.strip().replace("\n", " ") if c else "" for c in raw_row]
-                    if len(cells) < 5:
+                    non_empty = [c for c in cells if c]
+                    if len(non_empty) < 3 or not DATE_START_RE.match(non_empty[0]):
                         continue
-                    if not date_pattern.match(cells[0]):
-                        continue
-                    debit = _parse_money(cells[-3])
-                    credit = _parse_money(cells[-2])
-                    balance = _parse_money(cells[-1])
-                    narration = " ".join(cells[1:-3]).strip() or "Bank Entry"
-                    rows_out.append({
-                        "page": page_num,
-                        "date": cells[0],
-                        "narration": narration,
-                        "debit": debit,
-                        "credit": credit,
-                        "reported_balance": balance,
-                    })
 
-            # Fallback line-based parser if bank statement uses borderless text columns
-            if not rows_out:
-                text = page.extract_text() or ""
+                    date_str = non_empty[0]
+                    numeric_cells: list[str] = []
+                    text_cells: list[str] = []
+
+                    # Walk from right to left to grab trailing monetary columns (Balance, Credit, Debit)
+                    for cell in reversed(non_empty[1:]):
+                        if len(numeric_cells) < 3 and (MONEY_TOKEN_RE.match(cell) or cell == "-"):
+                            numeric_cells.insert(0, cell)
+                        else:
+                            text_cells.insert(0, cell)
+
+                    parsed = _parse_row_tokens(date_str, text_cells, numeric_cells, page_num)
+                    if parsed:
+                        page_rows.append(parsed)
+
+            # Pass 2: Line-by-line text extraction fallback (works for OPay, Moniepoint, Kuda, Stanbic)
+            if not page_rows:
+                text = page.extract_text(layout=True) or page.extract_text() or ""
                 for line in text.splitlines():
-                    parts = line.strip().split()
-                    if len(parts) >= 5 and date_pattern.match(parts[0]):
-                        try:
-                            bal = _parse_money(parts[-1])
-                            cred = _parse_money(parts[-2])
-                            deb = _parse_money(parts[-3])
-                            narr = " ".join(parts[1:-3])
-                            rows_out.append({
-                                "page": page_num,
-                                "date": parts[0],
-                                "narration": narr,
-                                "debit": deb,
-                                "credit": cred,
-                                "reported_balance": bal,
-                            })
-                        except Exception:
-                            continue
+                    stripped = line.strip()
+                    date_match = DATE_START_RE.match(stripped)
+                    if not date_match:
+                        continue
+
+                    date_str = date_match.group(0)
+                    remainder = stripped[len(date_str):].strip()
+                    # Split by 2+ spaces first to preserve multi-word narrations and currency tokens
+                    chunks = [c.strip() for c in re.split(r"\s{2,}", remainder) if c.strip()]
+                    if len(chunks) < 2:
+                        chunks = remainder.split()
+
+                    numeric_tokens: list[str] = []
+                    text_tokens: list[str] = []
+                    for tok in reversed(chunks):
+                        if len(numeric_tokens) < 3 and (MONEY_TOKEN_RE.match(tok) or tok == "-"):
+                            numeric_tokens.insert(0, tok)
+                        else:
+                            text_tokens.insert(0, tok)
+
+                    parsed = _parse_row_tokens(date_str, text_tokens, numeric_tokens, page_num)
+                    if parsed:
+                        page_rows.append(parsed)
+
+            rows_out.extend(page_rows)
 
     return rows_out
+
 def run_deterministic_audit(file_bytes: bytes) -> dict:
     """Runs deterministic kobo-level ledger reconciliation, metadata check, and cash-flow underwriting."""
     metadata_report = inspect_pdf_metadata(file_bytes)
