@@ -75,6 +75,8 @@ def _parse_money(val: str | None) -> float:
         return -num if is_neg else num
     except ValueError:
         return 0.0
+def _is_empty_amount_cell(cell: str) -> bool:
+    return cell.strip() in ("-", "--", "---", "—", "–", "nil", "n/a", "N/A")
 
 def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: list[str], page_num: int) -> dict | None:
     """Interprets numeric columns whether the bank uses (Debit, Credit, Balance) or (Signed Amount, Balance)."""
@@ -133,7 +135,7 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
 
                     # Walk from right to left to grab trailing monetary columns (Balance, Credit, Debit)
                     for cell in reversed(non_empty[1:]):
-                        if len(numeric_cells) < 3 and (MONEY_TOKEN_RE.match(cell) or cell == "-"):
+                        if len(numeric_cells) < 3 and (MONEY_TOKEN_RE.match(cell) or _is_empty_amount_cell(cell)):
                             numeric_cells.insert(0, cell)
                         else:
                             text_cells.insert(0, cell)
@@ -161,7 +163,7 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
                     numeric_tokens: list[str] = []
                     text_tokens: list[str] = []
                     for tok in reversed(chunks):
-                        if len(numeric_tokens) < 3 and (MONEY_TOKEN_RE.match(tok) or tok == "-"):
+                        if len(numeric_tokens) < 3 and (MONEY_TOKEN_RE.match(tok) or _is_empty_amount_cell(tok)):
                             numeric_tokens.insert(0, tok)
                         else:
                             text_tokens.insert(0, tok)
@@ -183,6 +185,13 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
         raise ValueError(
             "Could not extract at least 2 structured transaction rows. Ensure the PDF contains selectable text/tables (not a scanned camera photo)."
         )
+    if len(txs) >= 2:
+        fwd = abs(round(txs[0]["reported_balance"] + txs[1]["credit"] - txs[1]["debit"], 2) - txs[1]["reported_balance"])
+        rev_txs = list(reversed(txs))
+        rev = abs(round(rev_txs[0]["reported_balance"] + rev_txs[1]["credit"] - rev_txs[1]["debit"], 2) - rev_txs[1]["reported_balance"])
+        if fwd > 0.01 and rev <= 0.01:
+            txs = rev_txs
+
 
     reconciliation_breaks = []
     audited_rows = []
