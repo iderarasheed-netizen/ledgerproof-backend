@@ -359,7 +359,11 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
 
     wash_pairs = 0
     for i in range(len(txs) - 1):
+        if "owealth" in txs[i]["narration"].lower():
+            continue
         for j in range(i + 1, min(i + 4, len(txs))):
+            if "owealth" in txs[j]["narration"].lower():
+                continue
             if txs[i]["credit"] > 5000 and abs(txs[i]["credit"] - txs[j]["debit"]) < 0.01:
                 wash_pairs += 1
             elif txs[i]["debit"] > 5000 and abs(txs[i]["debit"] - txs[j]["credit"]) < 0.01:
@@ -370,7 +374,7 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
     integrity_score -= len(metadata_report["metadata_tamper_flags"]) * 15
     if wash_pairs >= 2:
         integrity_score -= min(20, wash_pairs * 5)
-    if chi_sq > 18.0 and len(nonzero_amts) >= 25:
+    if chi_sq > 500.0 and len(nonzero_amts) >= 25:
         integrity_score -= 10
     integrity_score = max(0, min(100, integrity_score))
 
