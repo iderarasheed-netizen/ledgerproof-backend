@@ -73,7 +73,7 @@ def _parse_money(val: str | None) -> float:
     if not val:
         return 0.0
     s = str(val).strip().upper()
-    is_neg = s.startswith("-") or s.endswith("DR")
+    is_neg = s.startswith("-") or s.endswith("-") or s.endswith("DR")
     cleaned = re.sub(r"[^\d.]", "", s)
     if not cleaned or cleaned == ".":
         return 0.0
@@ -85,6 +85,19 @@ def _parse_money(val: str | None) -> float:
         return -num if is_neg else num
     except ValueError:
         return 0.0
+
+
+def _parse_row_date(d_str: str) -> datetime | None:
+    parts = d_str.strip().split()
+    clean_d = " ".join(parts[:3]) if len(parts) > 1 else (parts[0] if parts else "")
+    for fmt in ("%d %b %Y", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d %B %Y"):
+        try:
+            return datetime.strptime(clean_d, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: list[str], page_num: int) -> dict | None:
     """Interprets numeric columns across Nigerian banks & fintechs (GTB, Access, Zenith, OPay, Moniepoint)."""
     if len(numeric_tokens) < 2:
@@ -140,6 +153,10 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
     with pdfplumber.open(io.BytesIO(file_bytes), password=password or "") as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
             page_rows: list[dict] = []
+            page_text_upper = (page.extract_text() or "").upper()
+            if page_num > 1 and ("OWEALTH STATEMENT" in page_text_upper or "OWEALTH ACCOUNT" in page_text_upper):
+                break
+
 
             tables = page.extract_tables() or []
             for table in tables:
@@ -154,7 +171,7 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
                         blob = non_empty[0]
                         m = EMBEDDED_OPAY_LINE_RE.search(blob)
                         if m:
-                            trans_time, _val_date, deb_str, cred_str, bal_str = m.groups()
+                            trans_time, _, deb_str, cred_str, bal_str = m.groups()
                             before = blob[:m.start()].strip()
                             after_lines = blob[m.end():].splitlines()
                             extra_desc = after_lines[1].strip() if len(after_lines) > 1 else ""
@@ -234,6 +251,13 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
                         page_rows.append(parsed)
 
             rows_out.extend(page_rows)
+            if page_rows and len(rows_out) > len(page_rows):
+                prev_page_dt = _parse_row_date(rows_out[-len(page_rows) - 1]["date"])
+                curr_page_dt = _parse_row_date(page_rows[0]["date"])
+                if prev_page_dt and curr_page_dt and (prev_page_dt - curr_page_dt).days > 30:
+                    # Remove the newly appended sub-account section and stop
+                    rows_out = rows_out[:-len(page_rows)]
+                    break
 
     return rows_out
 
@@ -267,15 +291,6 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
                 matches += 1
         return matches
 
-
-    def _parse_row_date(d_str: str) -> datetime | None:
-        clean_d = d_str.strip().split()[0] if len(d_str.strip().split()) == 1 else " ".join(d_str.strip().split()[:3])
-        for fmt in ("%d %b %Y", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d %B %Y"):
-            try:
-                return datetime.strptime(clean_d, fmt)
-            except ValueError:
-                continue
-        return None
 
     first_dt = _parse_row_date(txs[0]["date"])
     last_dt = _parse_row_date(txs[-1]["date"])
