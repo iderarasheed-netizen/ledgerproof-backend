@@ -125,29 +125,78 @@ def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: l
         "reported_balance": round(balance, 2),
     }
 
+EMBEDDED_OPAY_LINE_RE = re.compile(
+    r"(\d{2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2})\s+"
+    r"(\d{2}\s+[A-Za-z]{3}\s+\d{4})\s+"
+    r"([\d,]+\.\d{2}|--)\s+"
+    r"([\d,]+\.\d{2}|--)\s+"
+    r"([\d,]+\.\d{2})"
+)
+
 def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None) -> list[dict]:
-    """Extracts structured transaction rows across bordered tables and borderless Nigerian bank PDFs."""
+    """Extracts structured transaction rows across bordered tables, merged multi-line OPay rows, and borderless PDFs."""
     rows_out: list[dict] = []
 
     with pdfplumber.open(io.BytesIO(file_bytes), password=password or "") as pdf:
         for page_num, page in enumerate(pdf.pages, start=1):
             page_rows: list[dict] = []
 
-            # Pass 1: Structured table extraction (works for GTBank, Zenith, Access, UBA, Sample PDFs)
             tables = page.extract_tables() or []
             for table in tables:
                 for raw_row in table:
-                    cells = [c.strip().replace("\n", " ") if c else "" for c in raw_row]
+                    cells = [c.strip() if c else "" for c in raw_row]
                     non_empty = [c for c in cells if c]
-                    if len(non_empty) < 3 or not DATE_START_RE.match(non_empty[0]):
+                    if not non_empty:
                         continue
 
-                    date_str = non_empty[0]
+                    # Case A: Multi-line merged row where pdfplumber collapsed all columns into cells[0]
+                    if len(non_empty) == 1 and "\n" in non_empty[0]:
+                        blob = non_empty[0]
+                        m = EMBEDDED_OPAY_LINE_RE.search(blob)
+                        if m:
+                            trans_time, _val_date, deb_str, cred_str, bal_str = m.groups()
+                            before = blob[:m.start()].strip()
+                            after_lines = blob[m.end():].splitlines()
+                            extra_desc = after_lines[1].strip() if len(after_lines) > 1 else ""
+                            narration = f"{before} {extra_desc}".strip() or "Bank Transfer"
+                            page_rows.append({
+                                "page": page_num,
+                                "date": trans_time,
+                                "narration": narration[:120],
+                                "debit": 0.0 if _is_empty_amount_cell(deb_str) else abs(_parse_money(deb_str)),
+                                "credit": 0.0 if _is_empty_amount_cell(cred_str) else abs(_parse_money(cred_str)),
+                                "reported_balance": abs(_parse_money(bal_str)),
+                            })
+                        continue
+
+                    # Case B: Standard multi-column row (e.g., 8-column OPay row or 5-column bank row)
+                    cleaned_cells = [c.replace("\n", " ") for c in non_empty]
+                    if len(cleaned_cells) < 3 or not DATE_START_RE.match(cleaned_cells[0]):
+                        continue
+
+                    # Exact 8-column OPay layout: [TransTime, ValueDate, Desc, Debit, Credit, Balance, Channel, Ref]
+                    if len(cleaned_cells) >= 6 and (
+                        MONEY_TOKEN_RE.match(cleaned_cells[5])
+                    ) and (
+                        MONEY_TOKEN_RE.match(cleaned_cells[3]) or _is_empty_amount_cell(cleaned_cells[3])
+                    ) and (
+                        MONEY_TOKEN_RE.match(cleaned_cells[4]) or _is_empty_amount_cell(cleaned_cells[4])
+                    ):
+                        page_rows.append({
+                            "page": page_num,
+                            "date": cleaned_cells[0],
+                            "narration": cleaned_cells[2][:120] or "Bank Transaction",
+                            "debit": 0.0 if _is_empty_amount_cell(cleaned_cells[3]) else abs(_parse_money(cleaned_cells[3])),
+                            "credit": 0.0 if _is_empty_amount_cell(cleaned_cells[4]) else abs(_parse_money(cleaned_cells[4])),
+                            "reported_balance": abs(_parse_money(cleaned_cells[5])),
+                        })
+                        continue
+
+                    # Generic bank table fallback (walk right-to-left for [Debit, Credit, Balance])
+                    date_str = cleaned_cells[0]
                     numeric_cells: list[str] = []
                     text_cells: list[str] = []
-
-                    # Walk from right to left to grab trailing monetary columns (Balance, Credit, Debit)
-                    for cell in reversed(non_empty[1:]):
+                    for cell in reversed(cleaned_cells[1:]):
                         if len(numeric_cells) < 3 and (MONEY_TOKEN_RE.match(cell) or _is_empty_amount_cell(cell)):
                             numeric_cells.insert(0, cell)
                         else:
@@ -157,7 +206,7 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
                     if parsed:
                         page_rows.append(parsed)
 
-            # Pass 2: Line-by-line text extraction fallback (works for OPay, Moniepoint, Kuda, Stanbic)
+            # Pass 2: Line-by-line text extraction fallback for borderless PDFs
             if not page_rows:
                 text = page.extract_text(layout=True) or page.extract_text() or ""
                 for line in text.splitlines():
@@ -168,7 +217,6 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
 
                     date_str = date_match.group(0)
                     remainder = stripped[len(date_str):].strip()
-                    # Split by 2+ spaces first to preserve multi-word narrations and currency tokens
                     chunks = [c.strip() for c in re.split(r"\s{2,}", remainder) if c.strip()]
                     if len(chunks) < 2:
                         chunks = remainder.split()
