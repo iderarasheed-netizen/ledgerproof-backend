@@ -232,13 +232,19 @@ def extract_transactions_from_pdf(file_bytes: bytes, password: str | None = None
                     if parsed:
                         page_rows.append(parsed)
 
-            if page_rows and rows_out:
-                prev_page_dt = _parse_row_date(rows_out[-1]["date"])
-                curr_page_dt = _parse_row_date(page_rows[0]["date"])
-                if prev_page_dt and curr_page_dt and (prev_page_dt - curr_page_dt).days > 30:
-                    break
+                       # Stop immediately if a secondary savings sub-account table begins (date jumps backward > 7 days)
+            stopped_at_subaccount = False
+            for r in page_rows:
+                if rows_out:
+                    prev_dt = _parse_row_date(rows_out[-1]["date"])
+                    curr_dt = _parse_row_date(r["date"])
+                    if prev_dt and curr_dt and (prev_dt - curr_dt).days > 7:
+                        stopped_at_subaccount = True
+                        break
+                rows_out.append(r)
 
-            rows_out.extend(page_rows)
+            if stopped_at_subaccount:
+                break
 
     return rows_out
 def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> dict:
