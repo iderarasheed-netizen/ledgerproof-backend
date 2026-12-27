@@ -208,13 +208,16 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
         # Auto-detect (Credit, Debit, Balance) vs (Debit, Credit, Balance) and Ascending vs Descending order
     def _count_matches(rows: list[dict], swap_dc: bool) -> int:
         matches = 0
-        for i in range(1, min(len(rows), 25)):
+        for i in range(1, len(rows)):
             prev_b = rows[i - 1]["reported_balance"]
+            if "owealth" in rows[i]["narration"].lower() and rows[i]["reported_balance"] == 0.0:
+                continue
             deb = rows[i]["credit"] if swap_dc else rows[i]["debit"]
             cred = rows[i]["debit"] if swap_dc else rows[i]["credit"]
             if abs(round(prev_b + cred - deb, 2) - rows[i]["reported_balance"]) <= 0.01:
                 matches += 1
         return matches
+
 
     candidates = [
         (txs, False),
