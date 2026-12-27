@@ -359,15 +359,18 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
 
     wash_pairs = 0
     for i in range(len(txs) - 1):
-        if "owealth" in txs[i]["narration"].lower():
+        n1 = txs[i]["narration"].lower()
+        if "owealth" in n1 or "withdrawal and payment" in n1:
             continue
         for j in range(i + 1, min(i + 4, len(txs))):
-            if "owealth" in txs[j]["narration"].lower():
+            n2 = txs[j]["narration"].lower()
+            if "owealth" in n2 or "withdrawal and payment" in n2:
                 continue
             if txs[i]["credit"] > 5000 and abs(txs[i]["credit"] - txs[j]["debit"]) < 0.01:
                 wash_pairs += 1
             elif txs[i]["debit"] > 5000 and abs(txs[i]["debit"] - txs[j]["credit"]) < 0.01:
                 wash_pairs += 1
+
 
     integrity_score = 100
     integrity_score -= len(reconciliation_breaks) * 35
