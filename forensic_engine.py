@@ -267,14 +267,21 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
         return matches
 
 
-    candidates = [
-        (txs, False),
-        (txs, True),
-        (list(reversed(txs)), False),
-        (list(reversed(txs)), True),
-    ]
-    best_txs, should_swap = max(candidates, key=lambda item: _count_matches(item[0], item[1]))
-    txs = best_txs
+    fwd_normal = _count_matches(txs, False)
+    fwd_swapped = _count_matches(txs, True)
+    rev_txs = list(reversed(txs))
+    rev_normal = _count_matches(rev_txs, False)
+    rev_swapped = _count_matches(rev_txs, True)
+
+    best_fwd_score = max(fwd_normal, fwd_swapped)
+    best_rev_score = max(rev_normal, rev_swapped)
+
+    if best_rev_score > best_fwd_score + 10:
+        txs = rev_txs
+        should_swap = rev_swapped > rev_normal
+    else:
+        should_swap = fwd_swapped > fwd_normal
+
     if should_swap:
         for r in txs:
             r["debit"], r["credit"] = r["credit"], r["debit"]
@@ -304,9 +311,17 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
 
     for idx in range(1, len(txs)):
         row = txs[idx]
-        if "owealth" in row["narration"].lower() and row["reported_balance"] == 0.0 and prev_balance > 0:
-            row["debit"] = prev_balance
-            row["credit"] = 0.0
+        narr_lower = row["narration"].lower()
+        if "owealth" in narr_lower:
+            # OWealth interest credits go to OWealth sub-wallet, leaving Main Wallet balance unchanged
+            if abs(row["reported_balance"] - prev_balance) <= 0.01:
+                row["debit"] = 0.0
+                row["credit"] = 0.0
+            # OWealth auto-sweep resets Main Wallet balance to 0.00
+            elif row["reported_balance"] == 0.0 and prev_balance > 0:
+                row["debit"] = prev_balance
+                row["credit"] = 0.0
+
 
         expected_bal = round(prev_balance + row["credit"] - row["debit"], 2)
         diff = round(row["reported_balance"] - expected_bal, 2)
