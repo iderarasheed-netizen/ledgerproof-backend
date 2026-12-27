@@ -57,10 +57,17 @@ def inspect_pdf_metadata(file_bytes: bytes, password: str | None = None) -> dict
         "metadata_tamper_flags": flags,
     }
 
-MONEY_TOKEN_RE = re.compile(r"^[+-]?(?:₦|NGN)?\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?(?:\s*(?:CR|DR))?$", re.IGNORECASE)
+MONEY_TOKEN_RE = re.compile(
+    r"^[+-]\s*(?:₦|NGN)?\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?$|^(?:₦|NGN)?\s*\d{1,3}(?:,\d{3})*\.\d{2}(?:\s*(?:CR|DR))?$",
+    re.IGNORECASE,
+)
 DATE_START_RE = re.compile(
     r"^(?:\d{1,2}[-/\s](?:[A-Za-z]{3}|\d{1,2})[-/\s]\d{2,4}|\d{4}-\d{2}-\d{2})"
 )
+
+def _is_empty_amount_cell(cell: str) -> bool:
+    return cell.strip() in ("-", "--", "---", "—", "–", "nil", "n/a", "N/A")
+
 
 def _parse_money(val: str | None) -> float:
     if not val:
@@ -70,16 +77,16 @@ def _parse_money(val: str | None) -> float:
     cleaned = re.sub(r"[^\d.]", "", s)
     if not cleaned or cleaned == ".":
         return 0.0
+    # Ignore long transaction reference IDs (> 12 digits without decimal)
+    if "." not in cleaned and len(cleaned) >= 12:
+        return 0.0
     try:
         num = round(float(cleaned), 2)
         return -num if is_neg else num
     except ValueError:
         return 0.0
-def _is_empty_amount_cell(cell: str) -> bool:
-    return cell.strip() in ("-", "--", "---", "—", "–", "nil", "n/a", "N/A")
-
 def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: list[str], page_num: int) -> dict | None:
-    """Interprets numeric columns whether the bank uses (Debit, Credit, Balance) or (Credit, Debit, Balance)."""
+    """Interprets numeric columns across Nigerian banks & fintechs (GTB, Access, Zenith, OPay, Moniepoint)."""
     if len(numeric_tokens) < 2:
         return None
 
@@ -87,9 +94,17 @@ def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: l
     balance = _parse_money(numeric_tokens[-1])
 
     if len(numeric_tokens) >= 3:
-        col_a = abs(_parse_money(numeric_tokens[-3]))
-        col_b = abs(_parse_money(numeric_tokens[-2]))
-        debit, credit = col_a, col_b
+        raw_a = numeric_tokens[-3].strip()
+        raw_b = numeric_tokens[-2].strip()
+        if not _is_empty_amount_cell(raw_b) and (
+            raw_b.startswith(("+", "-")) or raw_b.upper().endswith(("CR", "DR"))
+        ):
+            signed_amt = _parse_money(raw_b)
+            debit = abs(signed_amt) if signed_amt < 0 else 0.0
+            credit = abs(signed_amt) if signed_amt > 0 else 0.0
+        else:
+            debit = abs(_parse_money(raw_a))
+            credit = abs(_parse_money(raw_b))
     else:
         raw_amt = numeric_tokens[-2].strip().upper()
         signed_amt = _parse_money(raw_amt)
@@ -97,6 +112,9 @@ def _parse_row_tokens(date_str: str, middle_tokens: list[str], numeric_tokens: l
             debit, credit = abs(signed_amt), 0.0
         else:
             debit, credit = 0.0, abs(signed_amt)
+
+    if "owealth" in narration.lower() and balance == 0.0 and debit > 0:
+        debit = 0.0
 
     return {
         "page": page_num,
@@ -235,6 +253,10 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
 
     for idx in range(1, len(txs)):
         row = txs[idx]
+        if "owealth" in row["narration"].lower() and row["reported_balance"] == 0.0 and prev_balance > 0:
+            row["debit"] = prev_balance
+            row["credit"] = 0.0
+
         expected_bal = round(prev_balance + row["credit"] - row["debit"], 2)
         diff = round(row["reported_balance"] - expected_bal, 2)
         is_tampered = abs(diff) > 0.01  # Tolerance of 1 kobo / cent
