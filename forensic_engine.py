@@ -313,15 +313,21 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
     for idx in range(1, len(txs)):
         row = txs[idx]
         narr_lower = row["narration"].lower()
+
         if "owealth" in narr_lower:
-            # OWealth interest credits go to OWealth sub-wallet, leaving Main Wallet balance unchanged
             if abs(row["reported_balance"] - prev_balance) <= 0.01:
                 row["debit"] = 0.0
                 row["credit"] = 0.0
-            # OWealth auto-sweep resets Main Wallet balance to 0.00
             elif row["reported_balance"] == 0.0 and prev_balance > 0:
                 row["debit"] = prev_balance
                 row["credit"] = 0.0
+        else:
+            # Handle fintech dual-wallet auto-sweeps (prior leftover swept to savings before new credit)
+            if prev_balance > 0 and row["credit"] > 0 and abs(row["reported_balance"] - row["credit"]) <= 0.01:
+                prev_balance = 0.0
+            # Handle fintech direct-from-savings debits where main wallet balance stays unchanged
+            elif row["debit"] > 0 and prev_balance < row["debit"] and abs(row["reported_balance"] - prev_balance) <= 0.01:
+                row["debit"] = 0.0
 
 
         expected_bal = round(prev_balance + row["credit"] - row["debit"], 2)
