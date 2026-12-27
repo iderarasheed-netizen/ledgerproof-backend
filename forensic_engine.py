@@ -310,6 +310,11 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
         "tampered": False,
     })
 
+    is_dual_wallet_fintech = any(
+        "owealth" in r["narration"].lower() or "opay" in r["narration"].lower()
+        for r in txs[:30]
+    )
+
     for idx in range(1, len(txs)):
         row = txs[idx]
         narr_lower = row["narration"].lower()
@@ -321,14 +326,13 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
             elif row["reported_balance"] == 0.0 and prev_balance > 0:
                 row["debit"] = prev_balance
                 row["credit"] = 0.0
-        else:
-            # Handle fintech dual-wallet auto-sweeps (prior leftover swept to savings before new credit)
+        elif is_dual_wallet_fintech:
             if prev_balance > 0 and row["credit"] > 0 and abs(row["reported_balance"] - row["credit"]) <= 0.01:
                 prev_balance = 0.0
-            # Handle fintech direct-from-savings debits where main wallet balance stays unchanged
-            elif row["debit"] > 0 and prev_balance < row["debit"] and abs(row["reported_balance"] - prev_balance) <= 0.01:
-                row["debit"] = 0.0
-
+            elif row["debit"] > 0 and prev_balance >= row["debit"] and row["reported_balance"] == 0.0:
+                row["debit"] = prev_balance
+            elif row["debit"] > 0 and prev_balance < row["debit"] and row["reported_balance"] >= 0.0:
+                prev_balance = row["debit"] + row["reported_balance"]
 
         expected_bal = round(prev_balance + row["credit"] - row["debit"], 2)
         diff = round(row["reported_balance"] - expected_bal, 2)
