@@ -258,7 +258,8 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
         matches = 0
         for i in range(1, len(rows)):
             prev_b = rows[i - 1]["reported_balance"]
-            if "owealth" in rows[i]["narration"].lower() and rows[i]["reported_balance"] == 0.0:
+            narr_lower = rows[i]["narration"].lower()
+            if "owealth" in narr_lower and rows[i]["reported_balance"] == 0.0:
                 continue
             deb = rows[i]["credit"] if swap_dc else rows[i]["debit"]
             cred = rows[i]["debit"] if swap_dc else rows[i]["credit"]
@@ -267,22 +268,22 @@ def run_deterministic_audit(file_bytes: bytes, password: str | None = None) -> d
         return matches
 
 
-    fwd_normal = _count_matches(txs, False)
-    fwd_swapped = _count_matches(txs, True)
-    rev_txs = list(reversed(txs))
-    rev_normal = _count_matches(rev_txs, False)
-    rev_swapped = _count_matches(rev_txs, True)
+    def _parse_row_date(d_str: str) -> datetime | None:
+        clean_d = d_str.strip().split()[0] if len(d_str.strip().split()) == 1 else " ".join(d_str.strip().split()[:3])
+        for fmt in ("%d %b %Y", "%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d", "%d %B %Y"):
+            try:
+                return datetime.strptime(clean_d, fmt)
+            except ValueError:
+                continue
+        return None
 
-    best_fwd_score = max(fwd_normal, fwd_swapped)
-    best_rev_score = max(rev_normal, rev_swapped)
+    first_dt = _parse_row_date(txs[0]["date"])
+    last_dt = _parse_row_date(txs[-1]["date"])
+    if first_dt and last_dt and first_dt > last_dt:
+        txs = list(reversed(txs))
 
-    if best_rev_score > best_fwd_score + 10:
-        txs = rev_txs
-        should_swap = rev_swapped > rev_normal
-    else:
-        should_swap = fwd_swapped > fwd_normal
-
-    if should_swap:
+    # Only swap Debit/Credit if swapped orientation yields strictly more exact balance matches
+    if _count_matches(txs, True) > _count_matches(txs, False) + 5:
         for r in txs:
             r["debit"], r["credit"] = r["credit"], r["debit"]
 
